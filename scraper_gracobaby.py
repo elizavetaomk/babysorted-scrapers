@@ -179,14 +179,31 @@ def extract_pushchair_flags(text):
     return is_from_birth, is_one_hand_fold, is_travel_system, is_cabin_approved
 
 
+def fetch(url):
+    """GET through Cloudflare, retrying when it blocks us (403/429/5xx) —
+    it lets GitHub's runners through most nights, not every request.
+    404 is returned as-is (the product is really gone)."""
+    for attempt, wait in enumerate((0, 15, 45)):
+        if wait:
+            time.sleep(wait)
+        try:
+            r = cffi_requests.get(url, impersonate="chrome131", headers=HEADERS, timeout=30)
+        except Exception as e:
+            print(f"    попытка {attempt + 1}: {e}")
+            continue
+        if r.status_code == 200 or r.status_code == 404:
+            return r
+        print(f"    попытка {attempt + 1}: HTTP {r.status_code}")
+    raise Exception(f"сайт не ответил после 3 попыток: {url}")
+
+
 def get_sitemap_urls():
-    r = cffi_requests.get(SITEMAP_URL, impersonate="chrome131", headers=HEADERS, timeout=30)
-    r.raise_for_status()
+    r = fetch(SITEMAP_URL)
     return re.findall(r'<loc>([^<]+)</loc>', r.text)
 
 
 def scrape_product(url, category, subcategory):
-    r = cffi_requests.get(url, impersonate="chrome131", headers=HEADERS, timeout=30)
+    r = fetch(url)  # raises when blocked → counted as an error, row kept
     if r.status_code != 200:
         return None
     html = r.text
@@ -286,14 +303,17 @@ def scrape_product(url, category, subcategory):
     return result
 
 
-def save_to_db(products):
+def save_to_db(products, allow_delete=True):
     in_stock_list = [p for p in products if p["in_stock"]]
     valid_ids = [p["external_id"] for p in in_stock_list]
     print(f"Товаров для сохранения: {len(in_stock_list)}")
 
     conn = psycopg2.connect(DB_URL)
     cur = conn.cursor()
-    if valid_ids:
+    if not allow_delete:
+        print("Были ошибки загрузки — старые товары не удаляем, только обновляем.")
+        cur.execute("SELECT 0")
+    elif valid_ids:
         cur.execute("DELETE FROM products WHERE source_store=%s AND market=%s AND external_id!=ALL(%s)",
                     (SOURCE_STORE, MARKET, valid_ids))
     else:
@@ -423,7 +443,9 @@ def main():
     for k, v in sorted(by_final.items()):
         print(f"  {k}: {v}")
 
-    save_to_db(products)
+    if to_scrape and errors > len(to_scrape) // 2:
+        raise SystemExit(f"Больше половины страниц не загрузилось ({errors}/{len(to_scrape)}) — базу не трогаем.")
+    save_to_db(products, allow_delete=(errors == 0))
     print("Готово!")
 
 

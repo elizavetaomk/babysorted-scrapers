@@ -30,6 +30,7 @@ scraper_dadadababy.py use for Shopify variants.
 from datetime import datetime, timezone
 import re
 import os
+import time
 import requests
 import psycopg2
 import psycopg2.extras
@@ -117,9 +118,19 @@ def fetch_category_products(category_id):
             "children": {"limit": 50},
         },
     }
-    r = requests.post(f"{API_URL}/{category_id}", headers=HEADERS, json=body, timeout=30)
-    r.raise_for_status()
-    return r.json().get("elements", [])
+    # Retry: one failed request used to fail the whole nightly US group
+    # (2026-12-22). A category that still fails raises → nothing is saved,
+    # so no product gets deleted because of a network blip.
+    for attempt, wait in enumerate((0, 15, 45)):
+        if wait:
+            time.sleep(wait)
+        try:
+            r = requests.post(f"{API_URL}/{category_id}", headers=HEADERS, json=body, timeout=30)
+            r.raise_for_status()
+            return r.json().get("elements", [])
+        except (requests.RequestException, ValueError) as e:
+            print(f"    попытка {attempt + 1}: {e}")
+    raise Exception(f"UPPAbaby API не ответил после 3 попыток (категория {category_id})")
 
 
 # label_value_1 is always "Age" when present, in plain English prose —

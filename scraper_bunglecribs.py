@@ -380,10 +380,26 @@ def save_to_supabase(products):
     conn.close()
 
 
+def store_closed():
+    """Shopify shows a "Store unavailable" page while the shop is paused
+    (Bungle US since 2026-12-17; products.json then only answers 429).
+    Treat that as "nothing to do": keep the existing rows, don't fail the
+    nightly run. Scraping resumes by itself once the shop reopens."""
+    try:
+        r = requests.get(STORE_URL, headers=HEADERS, timeout=30)
+    except requests.RequestException:
+        return False
+    return "store unavailable" in r.text[:5000].lower()
+
+
 def main():
     print("=" * 50)
     print("Скрапим Bungle (Shopify products.json)")
     print("=" * 50)
+
+    if store_closed():
+        print("⚠️  Магазин закрыт (Shopify «Store unavailable») — пропускаем, товары в базе не трогаем.")
+        return
 
     raw = get_all_products()
     print(f"Всего из API: {len(raw)}")
