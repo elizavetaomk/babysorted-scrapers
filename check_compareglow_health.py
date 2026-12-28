@@ -14,6 +14,7 @@ case where this check finishes before CompareGlow's own run does.
 
 import os
 import sys
+import time
 from datetime import date
 
 import requests
@@ -54,11 +55,19 @@ def notify_telegram(text):
 
 
 def store_state(store):
+    # 2026-12-28: the first night every request got 500 — the anon role's
+    # statement timeout, hit while CompareGlow's own nightly writes were
+    # running (same 21:00 UTC start). Retry with a pause instead of
+    # reporting 13 "check failed" lines for a database that is just busy.
     url = f"{SUPABASE_URL}/rest/v1/products"
-    r = requests.get(url, headers={**H, "Prefer": "count=exact", "Range": "0-0"},
-                     params={"select": "last_seen_at", "source_store": f"eq.{store}",
-                             "in_stock": "eq.true", "order": "last_seen_at.desc.nullslast"},
-                     timeout=30)
+    for attempt in range(4):
+        r = requests.get(url, headers={**H, "Prefer": "count=exact", "Range": "0-0"},
+                         params={"select": "last_seen_at", "source_store": f"eq.{store}",
+                                 "in_stock": "eq.true", "order": "last_seen_at.desc.nullslast"},
+                         timeout=60)
+        if r.status_code < 500:
+            break
+        time.sleep(30 * (attempt + 1))
     r.raise_for_status()
     count = int(r.headers.get("content-range", "*/0").split("/")[-1])
     rows = r.json()
@@ -85,6 +94,13 @@ def main():
         bad = any(p.startswith(f"{store}:") for p in problems)
         print(f"  {'[!] ' if bad else '     '}{store}: {count} в наличии, last_seen_at={last_seen}")
 
+    failed = [p for p in problems if "check failed" in p]
+    if failed and len(failed) == len(problems) == len(EXPECTED_STORES):
+        # Nothing was actually checked — one short line, not 13.
+        msg = f"⚠️ CompareGlow: проверка свежести не достучалась до базы (все {len(failed)} запросов с ошибкой). Данные не проверены."
+        print(msg)
+        notify_telegram(msg)
+        sys.exit(1)
     if problems:
         print("\nПРОБЛЕМЫ:\n" + "\n".join(f"  - {p}" for p in problems))
         notify_telegram("⚠️ CompareGlow: проблема со свежестью данных\n\n" + "\n".join(f"• {p}" for p in problems))
